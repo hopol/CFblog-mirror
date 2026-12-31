@@ -1,5 +1,5 @@
-commit=2437b8ae810c77d9e1079d38ff055aed4c5af306
-timestamp=2026-11-06T08:40:29Z
+commit=889ca4e5a1b38e2860cdb30e820ed5a1c9dd7c27
+timestamp=2026-12-31T08:43:22Z
 upstream_url=https://github.com/jkjoy/cfblog
 upstream_branch=main
-version=2.0.2
+version=2.1.0

@@ -3,9 +3,115 @@ import { Env, Post, PostResponse, Category, CategoryResponse, Tag, TagResponse, 
 // Cache for settings to avoid repeated DB queries
 let settingsCache: Record<string, any> | null = null;
 let cacheTimestamp = 0;
-const CACHE_TTL = 60000; // 1 minute
+const CACHE_TTL = 300000; // 5 minutes (writes call clearSettingsCache)
 const AI_TEXT_MODEL = '@cf/meta/llama-3.1-8b-instruct-fp8' as const;
 export const DEFAULT_GRAVATAR_BASE_URL = 'https://cn.cravatar.com/avatar';
+const BOT_USER_AGENT_PATTERN =
+  /bot|crawl|spider|slurp|bingpreview|facebookexternalhit|whatsapp|telegrambot|twitterbot|linkedinbot|discordbot|headless|lighthouse|pingdom|uptimerobot|curl|wget|python-requests|go-http-client|scrapy|bytespider|gptbot|claudebot|ccbot|semrush|ahrefs|mj12bot|dotbot|yandex/i;
+
+export function isBotUserAgent(userAgent?: string | null): boolean {
+  if (!userAgent) {
+    return false;
+  }
+  return BOT_USER_AGENT_PATTERN.test(userAgent);
+}
+
+export function isValidPositiveId(id: number): boolean {
+  return Number.isInteger(id) && id > 0;
+}
+
+export function sanitizeHttpUrl(value: unknown, options?: { allowRelative?: boolean }): string {
+  const raw = String(value ?? '').trim();
+  if (!raw) {
+    return '';
+  }
+
+  // Reject control characters and whitespace tricks
+  if (/[\u0000-\u001f\u007f]/.test(raw)) {
+    return '';
+  }
+
+  if (options?.allowRelative && raw.startsWith('/') && !raw.startsWith('//')) {
+    return raw;
+  }
+
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return '';
+    }
+    return parsed.toString();
+  } catch {
+    return '';
+  }
+}
+
+function isPrivateOrReservedHost(hostname: string): boolean {
+  const host = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host) {
+    return true;
+  }
+
+  if (
+    host === 'localhost' ||
+    host === '::1' ||
+    host === '::' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host.startsWith('fc') ||
+    host.startsWith('fd') ||
+    host.startsWith('fe80:')
+  ) {
+    return true;
+  }
+
+  // Reject IPv4 private, loopback, link-local, carrier-grade NAT, and unspecified ranges
+  const ipv4Match = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4Match) {
+    const [a, b] = [Number(ipv4Match[1]), Number(ipv4Match[2])];
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a >= 224) return true;
+  }
+
+  // Reject IPv4-mapped IPv6 addresses (e.g. ::ffff:127.0.0.1)
+  if (host.startsWith('::ffff:')) {
+    return true;
+  }
+
+  return false;
+}
+
+export function validatePublicWebhookUrl(value: unknown): string | null {
+  const raw = String(value ?? '').trim();
+  if (!raw) {
+    return '';
+  }
+
+  if (/[\u0000-\u001f\u007f]/.test(raw)) {
+    return null;
+  }
+
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'https:') {
+      return null;
+    }
+    if (parsed.username || parsed.password) {
+      return null;
+    }
+    if (isPrivateOrReservedHost(parsed.hostname)) {
+      return null;
+    }
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
 
 export function parsePageParam(value: unknown, fallback = 1): number {
   const parsed = parseInt(String(value ?? '').trim(), 10);
@@ -65,6 +171,7 @@ export async function getSiteSettings(env: Env): Promise<Record<string, any>> {
       site_url: 'http://localhost:8787',
       admin_email: 'admin@example.com',
       gravatar_base_url: DEFAULT_GRAVATAR_BASE_URL,
+      media_cdn_url: '',
       home_posts_per_page: '15',
       comment_turnstile_enabled: '0',
       comment_turnstile_site_key: '',
@@ -105,6 +212,7 @@ export async function getSiteSettings(env: Env): Promise<Record<string, any>> {
       site_url: 'http://localhost:8787',
       admin_email: 'admin@example.com',
       gravatar_base_url: DEFAULT_GRAVATAR_BASE_URL,
+      media_cdn_url: '',
       home_posts_per_page: '15',
       comment_turnstile_enabled: '0',
       comment_turnstile_site_key: '',
@@ -160,6 +268,86 @@ export function normalizeGravatarBaseUrl(value: unknown): string {
   } catch {
     return DEFAULT_GRAVATAR_BASE_URL;
   }
+}
+
+export function normalizeMediaCdnUrl(value: unknown): string {
+  const configuredUrl = String(value || '').trim();
+  if (!configuredUrl) {
+    return '';
+  }
+
+  try {
+    const url = new URL(configuredUrl);
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+      return '';
+    }
+
+    url.search = '';
+    url.hash = '';
+    const pathname = url.pathname.replace(/\/+$/, '');
+    return `${url.origin}${pathname === '/' ? '' : pathname}`;
+  } catch {
+    return '';
+  }
+}
+
+export function buildMediaPublicUrl(r2Key: string, mediaCdnUrl?: unknown): string {
+  const cleanKey = String(r2Key || '').replace(/^\/+/, '');
+  const cdnBase = normalizeMediaCdnUrl(mediaCdnUrl);
+  return cdnBase ? `${cdnBase}/${cleanKey}` : `/media/${cleanKey}`;
+}
+
+export function rewriteMediaUrl(value: unknown, mediaCdnUrl?: unknown): string {
+  const raw = String(value || '').trim();
+  if (!raw) {
+    return '';
+  }
+
+  const cdnBase = normalizeMediaCdnUrl(mediaCdnUrl);
+  if (!cdnBase) {
+    return raw;
+  }
+
+  if (raw.startsWith('/media/')) {
+    const key = raw.slice('/media/'.length).replace(/^\/+/, '');
+    return key ? `${cdnBase}/${key}` : raw;
+  }
+
+  if (/^https?:\/\//i.test(raw)) {
+    try {
+      const parsed = new URL(raw);
+      if (parsed.pathname.startsWith('/media/')) {
+        const key = parsed.pathname.slice('/media/'.length).replace(/^\/+/, '');
+        if (key) {
+          return `${cdnBase}/${key}${parsed.search}${parsed.hash}`;
+        }
+      }
+    } catch {
+      return raw;
+    }
+  }
+
+  return raw;
+}
+
+export function rewriteHtmlMediaUrls(html: string, mediaCdnUrl?: unknown): string {
+  const cdnBase = normalizeMediaCdnUrl(mediaCdnUrl);
+  if (!cdnBase || !html.includes('/media/')) {
+    return html;
+  }
+
+  return html.replace(
+    /\b(src|href|poster)=("([^"]*)"|'([^']*)')/gi,
+    (match, attrName: string, _quoted: string, doubleQuoted: string | undefined, singleQuoted: string | undefined) => {
+      const quote = doubleQuoted !== undefined ? '"' : "'";
+      const original = doubleQuoted ?? singleQuoted ?? '';
+      const rewritten = rewriteMediaUrl(original, cdnBase);
+      if (rewritten === original) {
+        return match;
+      }
+      return `${attrName}=${quote}${rewritten}${quote}`;
+    },
+  );
 }
 
 export function buildGravatarUrl(
@@ -380,8 +568,17 @@ export function generatePostLinks(post: Post, baseUrl: string): any {
 }
 
 // Convert database Post to WordPress REST API response format
-export function formatPostResponse(post: Post, baseUrl: string, categories: number[] = [], tags: number[] = []): PostResponse {
+export function formatPostResponse(
+  post: Post,
+  baseUrl: string,
+  categories: number[] = [],
+  tags: number[] = [],
+  mediaCdnUrl?: unknown
+): PostResponse {
   baseUrl = normalizeBaseUrl(baseUrl);
+  const featuredImageUrl = post.featured_image_url
+    ? rewriteMediaUrl(post.featured_image_url, mediaCdnUrl)
+    : undefined;
   return {
     id: post.id,
     date: post.published_at || post.created_at,
@@ -405,7 +602,7 @@ export function formatPostResponse(post: Post, baseUrl: string, categories: numb
     },
     author: post.author_id,
     featured_media: post.featured_media_id || 0,
-    featured_image_url: post.featured_image_url || undefined,
+    featured_image_url: featuredImageUrl,
     comment_status: post.comment_status,
     ping_status: 'closed',
     sticky: post.sticky === 1,
@@ -486,9 +683,9 @@ export function formatTagResponse(tag: Tag, baseUrl: string): TagResponse {
 }
 
 // Convert database Media to WordPress REST API response format
-export function formatMediaResponse(media: Media, baseUrl: string): MediaResponse {
+export function formatMediaResponse(media: Media, baseUrl: string, mediaCdnUrl?: unknown): MediaResponse {
   baseUrl = normalizeBaseUrl(baseUrl);
-  const mediaUrl = `/media/${media.r2_key.replace(/^\/+/, '')}`;
+  const mediaUrl = buildMediaPublicUrl(media.r2_key, mediaCdnUrl);
   return {
     id: media.id,
     date: media.created_at,
@@ -742,11 +939,12 @@ export async function sendWebhook(env: Env, event: WebhookEvent, data: any): Pro
     const webhookSecret = settings.webhook_secret;
     const webhookEvents = settings.webhook_events || '';
 
-    if (!webhookUrl || webhookUrl.trim() === '') {
+    const safeWebhookUrl = validatePublicWebhookUrl(webhookUrl);
+    if (!safeWebhookUrl) {
       return;
     }
 
-    const enabledEvents = webhookEvents.split(',').map((e: string) => e.trim());
+    const enabledEvents = webhookEvents.split(',').map((e: string) => e.trim()).filter(Boolean);
     if (enabledEvents.length > 0 && !enabledEvents.includes(event)) {
       return;
     }
@@ -790,9 +988,10 @@ export async function sendWebhook(env: Env, event: WebhookEvent, data: any): Pro
       headers['X-Webhook-Signature'] = `sha256=${hashHex}`;
     }
 
-    await fetch(webhookUrl, {
+    await fetch(safeWebhookUrl, {
       method: 'POST',
       headers,
+      redirect: 'error',
       body: JSON.stringify(payload)
     });
   } catch {
